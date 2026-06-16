@@ -412,12 +412,29 @@ export class Game {
       this._mp.onPlayerJoined = (id, name) => {
         this._gameUI?.showToast(`${name || '玩家'} 加入了遊戲 ✓`);
       };
-      this._mp.onDisconnect   = () => this._gameUI?.showToast('與伺服器斷線 ✗');
-      this._mp.onReconnect    = () => this._gameUI?.showToast('已重新連線並同步伺服器狀態 ✓');
+      this._mp.onDisconnect   = () => {
+        this._clearPendingTerritoryActions('disconnect');
+        this._gameUI?.showToast('與伺服器斷線 ✗');
+      };
+      this._mp.onReconnect    = () => {
+        this._clearPendingTerritoryActions('reconnected');
+        this._mpSendInfo();
+        this._mpSendTeam();
+        this._mpSendTerritory();
+        this._mpSendMapBuildings();
+        this._gameUI?.showToast('已重新連線並同步伺服器狀態 ✓');
+      };
       this._mp.onWorldSync    = (time, weather) => this._syncWorld(time, weather);
       // When the server corrects our position (speed-violation detected), snap
       // the local player sprite to the authoritative coordinates immediately.
       this._mp.onPositionCorrection = (x, y, angle) => this._onServerCorrection(x, y, angle);
+      if (this._mp.serverPosition) {
+        this._onServerCorrection(
+          this._mp.serverPosition.x,
+          this._mp.serverPosition.y,
+          this._mp.serverPosition.angle,
+        );
+      }
       this._mp.onWorldState = (worldState) => this._applyWorldState(worldState);
       // Apply the full canonical world state received in the 'welcome' message.
       // This ensures settlement control is in sync with the server before the
@@ -1094,6 +1111,18 @@ export class Game {
       this._pendingTerritoryActions.delete(actionKey);
       onRejected?.('offline');
     }
+  }
+
+  /**
+   * Reject and clear all territory actions waiting for an action response.
+   * @param {string} reason
+   */
+  _clearPendingTerritoryActions(reason) {
+    if (!this._pendingTerritoryActions.size) return;
+    for (const pending of this._pendingTerritoryActions.values()) {
+      pending.onRejected?.(reason);
+    }
+    this._pendingTerritoryActions.clear();
   }
 
   /** @param {object} msg */

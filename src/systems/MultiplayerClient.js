@@ -4,7 +4,7 @@
  *
  * ──────────────────────────── Protocol ────────────────────────────────────
  * Server → Client
- *   welcome       { type, id, seed, time, weather, name, gameState,
+ *   welcome       { type, id, seed, time, weather, x, y, angle, name, gameState,
  *                   worldState: { settlements: object, version: number },
  *                   serverConfig: { pvpEnabled, teamsEnabled, maxTeamNameLen } }
  *   name_taken    { type: 'name_taken', name }
@@ -74,6 +74,13 @@ export class MultiplayerClient {
 
     /** Weather state index received from the server. @type {number|null} */
     this.weather = null;
+
+    /**
+     * Authoritative local-player position included in welcome messages.
+     * Used on initial load/reconnect to avoid correcting from stale local saves.
+     * @type {{ x: number, y: number, angle: number }|null}
+     */
+    this.serverPosition = null;
 
     /**
      * Full game-state snapshot for this named account, as sent by the server in the
@@ -336,6 +343,9 @@ export class MultiplayerClient {
         this.seed       = typeof msg.seed    === 'number' ? msg.seed    : null;
         this.dayTime    = typeof msg.time    === 'number' ? msg.time    : null;
         this.weather    = typeof msg.weather === 'number' ? msg.weather : null;
+        this.serverPosition = (Number.isFinite(msg.x) && Number.isFinite(msg.y) && Number.isFinite(msg.angle))
+          ? { x: msg.x, y: msg.y, angle: msg.angle }
+          : null;
         this.gameState  = msg.gameState ?? null;
         this.worldState = msg.worldState ?? null;
         this.serverConfig = msg.serverConfig ?? null;
@@ -387,6 +397,9 @@ export class MultiplayerClient {
   _emitWelcomeSync() {
     if (this.worldState) this.onWorldState?.(this.worldState);
     if (typeof this.serverGold === 'number') this.onGoldSync?.(this.serverGold);
+    if (this.serverPosition) {
+      this.onPositionCorrection?.(this.serverPosition.x, this.serverPosition.y, this.serverPosition.angle);
+    }
     if (typeof this.dayTime === 'number' && typeof this.weather === 'number') {
       this.onWorldSync?.(this.dayTime, this.weather);
     }
