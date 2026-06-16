@@ -589,6 +589,14 @@ export class GameUI {
     this.onCaptureSettlement = null;
 
     /**
+     * Callback invoked before a territory-changing action is applied locally.
+     * Multiplayer uses this to ask the server for authoritative validation;
+     * single-player leaves it null and applies immediately.
+     * @type {((kind: 'capture'|'liberate', key: string, onAccepted: () => void, onRejected: (reason: string) => void) => void)|null}
+     */
+    this.onTerritoryActionRequested = null;
+
+    /**
      * Callback invoked whenever the player changes their kingdom name, flag,
      * or any other visual property.  The game uses this to rebuild map
      * structures so the updated flag is reflected immediately on the map.
@@ -2895,9 +2903,10 @@ export class GameUI {
 
     if (roll < successChance) {
       // Success – annex the settlement peacefully
-      this._captureSettlement(settlement);
-      this._addInboxMessage('🏰', `${settlement.name} 接受了玩家的統治建議，和平納入版圖！`);
-      if (this._activePanel === 'nations') this._renderDiplomacy();
+      this.requestCaptureSettlement(settlement, () => {
+        this._addInboxMessage('🏰', `${settlement.name} 接受了玩家的統治建議，和平納入版圖！`);
+        if (this._activePanel === 'nations') this._renderDiplomacy();
+      });
     } else {
       // Failure – the settlement refuses
       const chancePercent = Math.round(successChance * 100);
@@ -4068,7 +4077,7 @@ export class GameUI {
     };
 
     document.getElementById('btn-acq-sell').onclick = () => {
-      this.inventory.addItem({ name: '金幣', type: 'loot', icon: '🪙', quantity: 20 });
+      this._addGold(20, 'sell');
       this._toast(`已賣掉 ${unitData.name}，獲得 20 金幣`);
       if (this._activePanel === 'backpack') this._renderBackpack();
       close();
@@ -4331,6 +4340,9 @@ export class GameUI {
    *   'peace_treaty'     – gold received as part of a peace deal
    *   'npc_gift'         – goodwill gift delivered by an NPC nation
    *   'refund'           – operation refund (failed dispatch, overpayment, etc.)
+   *   'capture'          – spoils from governing a captured settlement
+   *   'plunder'          – spoils from looting a settlement
+   *   'sell'             – item or recruit sold by the player
    *
    * @param {number} amount
    * @param {string} [source='']  Income source tag (see above).
@@ -4596,7 +4608,7 @@ export class GameUI {
         if (!invItem) return;
 
         this.inventory.removeItem(invId, 1);
-        this.inventory.addItem({ name: '金幣', type: 'loot', icon: '🪙', quantity: sellPrice });
+        this._addGold(sellPrice, 'sell');
         this._toast(`💰 出售了 ${invItem.icon} ${invItem.name}（+${sellPrice} 🪙）`);
         this._refreshGoldDisplay();
         // Re-render to update quantities
@@ -7178,6 +7190,73 @@ export class GameUI {
   }
 
   /**
+   * Request capture of a settlement.  In multiplayer this waits for the server's
+   * action_ok before mutating local state; in single-player it applies immediately.
+   * @param {import('../systems/NationSystem.js').Settlement} settlement
+   * @param {(() => void)|null} [afterApply=null]
+   * @returns {boolean} true when applied synchronously, false when pending/rejected.
+   */
+  requestCaptureSettlement(settlement, afterApply = null) {
+    return this._requestTerritoryAction(
+      'capture',
+      settlement,
+      () => this._captureSettlement(settlement),
+      afterApply,
+    );
+  }
+
+  /**
+   * Request liberation of a settlement.  Multiplayer defers local mutation until
+   * the server confirms ownership; single-player applies immediately.
+   * @param {import('../systems/NationSystem.js').Settlement} settlement
+   * @param {(() => void)|null} [afterApply=null]
+   * @returns {boolean} true when applied synchronously, false when pending/rejected.
+   */
+  requestLiberateSettlement(settlement, afterApply = null) {
+    return this._requestTerritoryAction(
+      'liberate',
+      settlement,
+      () => this._liberateSettlement(settlement),
+      afterApply,
+    );
+  }
+
+  /**
+   * Shared territory-action gate used by capture/liberate request methods.
+   * @param {'capture'|'liberate'} kind
+   * @param {import('../systems/NationSystem.js').Settlement} settlement
+   * @param {() => boolean} applyLocal
+   * @param {(() => void)|null} afterApply
+   * @returns {boolean}
+   */
+  _requestTerritoryAction(kind, settlement, applyLocal, afterApply) {
+    const key = this._settlementKey(settlement);
+    if (!key) return false;
+
+    const applyAndNotify = () => {
+      const changed = applyLocal();
+      if (changed && typeof afterApply === 'function') afterApply();
+    };
+
+    if (typeof this.onTerritoryActionRequested === 'function') {
+      this._toast('⏳ 等待伺服器確認領土變更...');
+      this.onTerritoryActionRequested(
+        kind,
+        key,
+        applyAndNotify,
+        (reason) => {
+          const suffix = reason ? `（${reason}）` : '';
+          this._toast(`⚠ 領土變更被伺服器拒絕${suffix}`);
+        },
+      );
+      return false;
+    }
+
+    applyAndNotify();
+    return true;
+  }
+
+  /**
    * Returns true if any player-placed building of `bldgType` exists within
    * `distance` Chebyshev tiles of (tx, ty).
    * @param {number} tx
@@ -9419,8 +9498,7 @@ export class GameUI {
       if (result === 'victory' && !alreadyCaptured && !alreadyPlundered) {
         if (isNeutralTarget) {
           actionsEl.querySelector('#btn-battle-govern')?.addEventListener('click', () => {
-            this._captureSettlement(settlement);
-            this._renderBattleScene();
+            this.requestCaptureSettlement(settlement, () => this._renderBattleScene());
           });
           actionsEl.querySelector('#btn-battle-plunder')?.addEventListener('click', () => {
             this._plunderSettlement(settlement);
@@ -9428,16 +9506,14 @@ export class GameUI {
           });
         } else {
           actionsEl.querySelector('#btn-battle-capture')?.addEventListener('click', () => {
-            this._captureSettlement(settlement);
-            this._renderBattleScene();
+            this.requestCaptureSettlement(settlement, () => this._renderBattleScene());
           });
           actionsEl.querySelector('#btn-battle-plunder')?.addEventListener('click', () => {
             this._plunderSettlement(settlement);
             this._renderBattleScene();
           });
           actionsEl.querySelector('#btn-battle-liberate')?.addEventListener('click', () => {
-            this._liberateSettlement(settlement);
-            this._renderBattleScene();
+            this.requestLiberateSettlement(settlement, () => this._renderBattleScene());
           });
         }
       }
@@ -9914,10 +9990,11 @@ export class GameUI {
    * - Updates `_playerSettlementCount`
    * - Awards gold + the settlement's resources as spoils
    * @param {import('../systems/NationSystem.js').Settlement} settlement
+   * @returns {boolean} true when local state changed.
    */
   _captureSettlement(settlement) {
     const key = this._settlementKey(settlement);
-    if (!key || this._capturedSettlements.has(key)) return;
+    if (!key || this._capturedSettlements.has(key)) return false;
 
     // Track whether this was a neutral (liberated) settlement before we mutate state.
     const wasNeutral = this._liberatedSettlements.has(key);
@@ -9951,7 +10028,7 @@ export class GameUI {
     const goldReward = settlement.type === 'castle'
       ? 50 + settlement.economyLevel * 20
       : 20 + settlement.economyLevel * 10;
-    this.inventory.addItem({ name: '金幣', type: 'loot', icon: '🪙', quantity: goldReward });
+    this._addGold(goldReward, 'capture');
 
     // Award one unit of each of the settlement's resources.
     const iconMap = {
@@ -9995,6 +10072,8 @@ export class GameUI {
         this._renderDiplomacy();
       }
     }
+
+    return true;
   }
 
   /**
@@ -10016,7 +10095,7 @@ export class GameUI {
     const goldReward = settlement.type === 'castle'
       ? PLUNDER_BASE_CASTLE   + settlement.economyLevel * PLUNDER_ECONOMY_CASTLE
       : PLUNDER_BASE_VILLAGE  + settlement.economyLevel * PLUNDER_ECONOMY_VILLAGE;
-    this.inventory.addItem({ name: '金幣', type: 'loot', icon: '🪙', quantity: goldReward });
+    this._addGold(goldReward, 'plunder');
 
     // Award resources (more than capture since this is pure plunder).
     settlement.resources.forEach(res => {
@@ -10044,10 +10123,11 @@ export class GameUI {
    * Liberate a settlement after victory: release it as a neutral city.
    * The settlement is freed from its original nation's control and flies a white flag.
    * @param {import('../systems/NationSystem.js').Settlement} settlement
+   * @returns {boolean} true when local state changed.
    */
   _liberateSettlement(settlement) {
     const key = this._settlementKey(settlement);
-    if (!key) return;
+    if (!key) return false;
 
     // Remove from captured set if it was previously captured.
     if (this._capturedSettlements.has(key)) {
@@ -10072,6 +10152,8 @@ export class GameUI {
     if (typeof this.onCaptureSettlement === 'function') {
       this.onCaptureSettlement();
     }
+
+    return true;
   }
 
   /**

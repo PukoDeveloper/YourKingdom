@@ -37,7 +37,8 @@
  *         'liberate'   – { key: 'castle:N'|'village:N' }
  *         'gold_earn'  – { amount: number, source: string }
  *                         source must be one of: treasury, trade, diplomacy_demand,
- *                         peace_treaty, npc_gift, refund.  Unknown sources rejected.
+ *                         peace_treaty, npc_gift, refund, capture, plunder, sell.
+ *                         Unknown sources rejected.
  *         'gold_spend' – { amount: number }
  *                         Server deducts from authoritative balance; if amount exceeds
  *                         the server's tracked value a gold_sync correction is sent.
@@ -82,18 +83,26 @@
  *   Anonymous connections receive { type: 'name_required' } and are closed.
  */
 
+import fs from 'node:fs';
+import path from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
 import { MapData }                   from './src/world/MapData.js';
-import { TILE_SIZE, MAP_WIDTH, MAP_HEIGHT } from './src/world/constants.js';
+import { TILE_SIZE, MAP_WIDTH, MAP_HEIGHT, TERRAIN } from './src/world/constants.js';
 
 const PORT                = Number(process.env.PORT ?? 3000);
 const TICK_MS             = 50;     // broadcast interval (20 Hz)
 /** Maximum length accepted for a player name. */
 const MAX_NAME_LEN        = 20;
 
-// World seed: fixed for the lifetime of this server process so every client
-// that connects (or reconnects) generates the same deterministic map.
-const WORLD_SEED = Math.floor(Math.random() * 0xFFFFFF);
+const STATE_FILE = path.resolve(process.env.MULTIPLAYER_STATE_FILE ?? './data/multiplayer-state.json');
+const PERSIST_DEBOUNCE_MS = 500;
+const _persistedState = _loadPersistedState();
+
+// World seed: persisted across server restarts so every client keeps the same
+// deterministic map after reconnecting to a restarted multiplayer server.
+const WORLD_SEED = Number.isInteger(_persistedState?.worldSeed)
+  ? _persistedState.worldSeed
+  : Math.floor(Math.random() * 0xFFFFFF);
 
 // ---------------------------------------------------------------------------
 // Server configuration (read from environment variables)
@@ -132,6 +141,9 @@ const SERVER_CONFIG = Object.freeze({
  * @type {import('./src/world/MapData.js').MapData}
  */
 const _worldData = new MapData(WORLD_SEED);
+const _startTile = _worldData.findStartTile();
+const DEFAULT_SPAWN_X = (_startTile.tileX + 0.5) * TILE_SIZE;
+const DEFAULT_SPAWN_Y = (_startTile.tileY + 0.5) * TILE_SIZE;
 
 // ---------------------------------------------------------------------------
 // Movement and territory validation constants
@@ -150,6 +162,13 @@ const MAX_PLAYER_SPEED_PX_S = 260;
  * requiring precise clock synchronisation between client and server.
  */
 const MOVE_JITTER_MS = 300;
+
+/**
+ * New players start at the deterministic world spawn.  Their first movement
+ * packet is allowed a small grace radius for loading/input jitter, but no
+ * longer allows an arbitrary one-time teleport across the map.
+ */
+const FIRST_MOVE_MAX_DISTANCE_PX = 8 * TILE_SIZE;
 
 /**
  * Maximum world-pixel distance from a settlement's centre that a player must
@@ -174,6 +193,9 @@ const GOLD_EARN_SOURCES = {
   peace_treaty:       50_000, // gold received as part of a peace deal
   npc_gift:            2_000, // goodwill gift from an NPC nation
   refund:             10_000, // operation refund (failed dispatch, overpayment, …)
+  capture:             5_000, // settlement governance spoils
+  plunder:             5_000, // settlement plunder spoils
+  sell:                10_000, // item/recruit sales
 };
 
 /**
@@ -263,8 +285,8 @@ const wss = new WebSocketServer({ port: PORT });
  *   liberated: string[],
  *   team: string,
  * }>}
- * hasPosition: false until the client sends its first 'move' message, so we
- * don't broadcast the placeholder (0,0) position to other players.
+ * hasPosition: false until a new client sends its first validated 'move'
+ * message, so we don't broadcast the spawn placeholder to other players.
  * lastMoveMs: server timestamp (ms) of the last accepted 'move' message, used
  * for movement-speed validation.
  * team: team name declared by the player via the 'team' message (empty = no team).
@@ -311,6 +333,7 @@ function broadcastWorldDelta(changedKeys) {
     // null = returned to default NPC control (key removed from map)
     delta[k] = sharedWorld.settlements.has(k) ? sharedWorld.settlements.get(k) : null;
   }
+  _schedulePersist();
   broadcast(JSON.stringify({ type: 'worldDelta', settlements: delta, version: sharedWorld.version }));
 }
 
@@ -318,16 +341,201 @@ function broadcastWorldDelta(changedKeys) {
 const _isValidSettlementKey = k => typeof k === 'string' && /^(castle|village):\d+$/.test(k);
 
 /**
+ * Validate player-published map buildings before including them in shared state.
+ * This keeps remote bridges/mines/camps consistent with terrain rules and avoids
+ * duplicate structures stacked on a single tile.
+ * @param {{ type: string, tx: number, ty: number }} b
+ * @returns {boolean}
+ */
+function _isValidMapBuilding(b) {
+  if (!b || typeof b !== 'object') return false;
+  if (!Number.isInteger(b.tx) || b.tx < 0 || b.tx >= MAP_WIDTH) return false;
+  if (!Number.isInteger(b.ty) || b.ty < 0 || b.ty >= MAP_HEIGHT) return false;
+
+  const terrain = _worldData.getTerrain(b.tx, b.ty);
+  if (b.type === 'lumberCamp') return terrain === TERRAIN.FOREST;
+  if (b.type === 'mine')       return terrain === TERRAIN.MOUNTAIN;
+  if (b.type === 'bridge')     return terrain === TERRAIN.WATER;
+  return false;
+}
+
+/** @param {unknown} raw */
+function _normaliseSettlementList(raw) {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const key of raw) {
+    if (!_isValidSettlementKey(key) || seen.has(key)) continue;
+    seen.add(key);
+    out.push(key);
+    if (out.length >= 200) break;
+  }
+  return out;
+}
+
+/** @param {unknown} raw */
+function _normaliseMapBuildings(raw) {
+  if (!Array.isArray(raw)) return [];
+  const seenTiles = new Set();
+  const out = [];
+  for (const b of raw) {
+    if (!_isValidMapBuilding(b)) continue;
+    const tileKey = `${b.tx},${b.ty}`;
+    if (seenTiles.has(tileKey)) continue;
+    seenTiles.add(tileKey);
+    out.push({ type: b.type, tx: b.tx, ty: b.ty });
+    if (out.length >= 500) break;
+  }
+  return out;
+}
+
+function _kingdomFromSave(gameState) {
+  const pk = gameState?.playerKingdom;
+  if (!pk || typeof pk !== 'object') return null;
+  const name = typeof pk.name === 'string' ? pk.name.slice(0, 40) : '';
+  return name ? { name, color: '#64b5f6' } : null;
+}
+
+/**
  * Persistent name-based identity store.
  * Key: playerName (lowercase)
- * Value: { x, y, angle, gameState, gold }
+ * Value: { x, y, angle, gameState, gold, appearance, kingdom, captured,
+ *          liberated, team, mapBuildings }
  *   `gold`  – server-tracked authoritative gold balance for this player.
  *             null when no save has been received yet; initialised from the
  *             first save blob and then maintained exclusively by the server.
  * Entries are never deleted – they persist for the lifetime of the server process.
- * @type {Map<string, { x: number, y: number, angle: number, gameState: object|null, gold: number|null }>}
+ * @type {Map<string, { x: number, y: number, angle: number, gameState: object|null, gold: number|null, appearance?: object|null, kingdom?: {name:string,color:string}|null, captured?: string[], liberated?: string[], team?: string, mapBuildings?: {type:string,tx:number,ty:number}[] }>}
  */
 const namedSessions = new Map();
+
+_restorePersistedState(_persistedState);
+
+/** Load multiplayer server state from disk. */
+function _loadPersistedState() {
+  try {
+    if (!fs.existsSync(STATE_FILE)) return null;
+    return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+  } catch (err) {
+    console.warn(`[⚠] Failed to load multiplayer state from ${STATE_FILE}: ${err.message}`);
+    return null;
+  }
+}
+
+/** Convert the in-memory server state to a JSON-safe snapshot. */
+function _snapshotPersistentState() {
+  return {
+    version: 1,
+    worldSeed: WORLD_SEED,
+    worldTime: WORLD_TIME,
+    worldWeather: WORLD_WEATHER,
+    weatherTimer: _weatherTimer,
+    sharedWorld: {
+      version: sharedWorld.version,
+      settlements: _worldSnapshot(),
+    },
+    namedSessions: Object.fromEntries(namedSessions),
+  };
+}
+
+let _persistTimer = null;
+
+/** Persist state soon, coalescing bursts of multiplayer messages into one write. */
+function _schedulePersist() {
+  if (_persistTimer) return;
+  _persistTimer = setTimeout(() => {
+    _persistTimer = null;
+    _persistNow();
+  }, PERSIST_DEBOUNCE_MS);
+}
+
+/** Persist the current server state immediately. */
+function _persistNow() {
+  try {
+    fs.mkdirSync(path.dirname(STATE_FILE), { recursive: true });
+    fs.writeFileSync(STATE_FILE, `${JSON.stringify(_snapshotPersistentState())}\n`);
+  } catch (err) {
+    console.error(`[!] Failed to persist multiplayer state to ${STATE_FILE}: ${err.message}`);
+  }
+}
+
+/**
+ * Restore persisted shared world, sessions, time and weather into memory.
+ * Invalid entries are ignored so a partially corrupt file does not prevent the
+ * server from starting.
+ * @param {object|null} state
+ */
+function _restorePersistedState(state) {
+  if (!state || typeof state !== 'object') return;
+
+  if (Number.isFinite(state.worldTime)) {
+    WORLD_TIME = ((state.worldTime % 1) + 1) % 1;
+  }
+  if (Number.isInteger(state.worldWeather) && state.worldWeather >= WEATHER_CLEAR && state.worldWeather <= WEATHER_STORM) {
+    WORLD_WEATHER = state.worldWeather;
+  }
+  if (Number.isFinite(state.weatherTimer) && state.weatherTimer > 0) {
+    _weatherTimer = state.weatherTimer;
+  }
+
+  const persistedWorld = state.sharedWorld;
+  if (persistedWorld && typeof persistedWorld === 'object') {
+    if (Number.isInteger(persistedWorld.version) && persistedWorld.version >= 0) {
+      sharedWorld.version = persistedWorld.version;
+    }
+    const settlements = persistedWorld.settlements;
+    if (settlements && typeof settlements === 'object') {
+      for (const [key, control] of Object.entries(settlements)) {
+        if (!_isValidSettlementKey(key) || !control || typeof control !== 'object') continue;
+        const controllingNationId = Number(control.controllingNationId);
+        if (controllingNationId !== -1 && controllingNationId !== -2) continue;
+        const ownerName = typeof control.ownerName === 'string' && control.ownerName
+          ? control.ownerName.toLowerCase()
+          : null;
+        if (controllingNationId === -1 && !ownerName) continue;
+        sharedWorld.settlements.set(key, {
+          ownerName,
+          controllingNationId,
+          ownerColor: typeof control.ownerColor === 'string' ? control.ownerColor : null,
+          ownerKingdomName: typeof control.ownerKingdomName === 'string' ? control.ownerKingdomName : '',
+        });
+      }
+    }
+  }
+
+  const sessions = state.namedSessions;
+  if (sessions && typeof sessions === 'object') {
+    for (const [rawName, rawSession] of Object.entries(sessions)) {
+      if (!rawSession || typeof rawSession !== 'object') continue;
+      const key = String(rawName).toLowerCase().trim().slice(0, MAX_NAME_LEN);
+      if (!key) continue;
+      namedSessions.set(key, {
+        x: Number.isFinite(rawSession.x) ? rawSession.x : DEFAULT_SPAWN_X,
+        y: Number.isFinite(rawSession.y) ? rawSession.y : DEFAULT_SPAWN_Y,
+        angle: Number.isFinite(rawSession.angle) ? rawSession.angle : 0,
+        gameState: rawSession.gameState && typeof rawSession.gameState === 'object'
+          ? rawSession.gameState
+          : null,
+        gold: Number.isInteger(rawSession.gold) && rawSession.gold >= 0
+          ? rawSession.gold
+          : null,
+        appearance: rawSession.appearance && typeof rawSession.appearance === 'object'
+          ? rawSession.appearance
+          : null,
+        kingdom: rawSession.kingdom && typeof rawSession.kingdom === 'object'
+          ? {
+              name: typeof rawSession.kingdom.name === 'string' ? rawSession.kingdom.name.slice(0, 40) : '',
+              color: typeof rawSession.kingdom.color === 'string' ? rawSession.kingdom.color.slice(0, 12) : '#64b5f6',
+            }
+          : _kingdomFromSave(rawSession.gameState),
+        captured: _normaliseSettlementList(rawSession.captured ?? rawSession.gameState?.capturedSettlements),
+        liberated: _normaliseSettlementList(rawSession.liberated ?? rawSession.gameState?.liberatedSettlements),
+        team: typeof rawSession.team === 'string' ? sanitiseTeamName(rawSession.team) : '',
+        mapBuildings: _normaliseMapBuildings(rawSession.mapBuildings ?? rawSession.gameState?.mapBuildings),
+      });
+    }
+  }
+}
 
 /** Sanitise a player name: trim, limit length, strip control chars. */
 function sanitiseName(raw) {
@@ -376,56 +584,55 @@ wss.on('connection', (ws, req) => {
   if (namedSessions.has(nameKey)) {
     // Restore existing named session (last-known position, and saved game state).
     const prev = namedSessions.get(nameKey);
+    const savedGs = prev.gameState;
     // Bootstrap server gold from the save blob when not yet known (e.g. after server restart).
     if (prev.gold === null || prev.gold === undefined) {
       prev.gold = _extractGoldFromSave(prev.gameState);
+      _schedulePersist();
     }
+    const restoredCaptured     = _normaliseSettlementList(prev.captured ?? savedGs?.capturedSettlements);
+    const restoredLiberated    = _normaliseSettlementList(prev.liberated ?? savedGs?.liberatedSettlements);
+    const restoredMapBuildings = _normaliseMapBuildings(prev.mapBuildings ?? savedGs?.mapBuildings);
+    const restoredKingdom      = prev.kingdom ?? _kingdomFromSave(savedGs);
     // hasPosition: true – we have the last-known position from namedSessions.
-    players.set(id, { ws, x: prev.x, y: prev.y, angle: prev.angle, name: incomingName, hasPosition: true, lastMoveMs: Date.now(), appearance: null, kingdom: null, captured: [], liberated: [], team: '', mapBuildings: [], gold: prev.gold ?? 0 });
+    players.set(id, { ws, x: prev.x, y: prev.y, angle: prev.angle, name: incomingName, hasPosition: true, lastMoveMs: Date.now(), appearance: prev.appearance ?? null, kingdom: restoredKingdom, captured: restoredCaptured, liberated: restoredLiberated, team: prev.team ?? '', mapBuildings: restoredMapBuildings, gold: prev.gold ?? 0 });
 
     // ── Restore this player's territory into sharedWorld ──────────────────
     // Any settlement they previously owned or liberated is restored into the
     // canonical world state, provided no other player has since claimed it.
-    const savedGs = prev.gameState;
     const restoredChanged = [];
-    if (savedGs) {
-      if (Array.isArray(savedGs.capturedSettlements)) {
-        for (const k of savedGs.capturedSettlements) {
-          if (!_isValidSettlementKey(k)) continue;
-          const existing = sharedWorld.settlements.get(k);
-          if (!existing) {
-            // Unclaimed – restore as this player's capture.
-            const ownerColor = typeof savedGs.playerKingdom?.color === 'string' ? savedGs.playerKingdom.color : '#64b5f6';
-            const ownerKingdomName = typeof savedGs.playerKingdom?.name === 'string' ? savedGs.playerKingdom.name : '';
-            sharedWorld.settlements.set(k, { ownerName: nameKey, controllingNationId: -1, ownerColor, ownerKingdomName });
-            restoredChanged.push(k);
-          } else if (existing.ownerName === nameKey) {
-            // Already recorded as ours (e.g. from a previous restore in the same session) – keep.
-          }
-          // else: another player already owns it – skip silently.
-        }
+    for (const k of restoredCaptured) {
+      const existing = sharedWorld.settlements.get(k);
+      if (!existing) {
+        // Unclaimed – restore as this player's capture.
+        const ownerColor = restoredKingdom?.color ?? '#64b5f6';
+        const ownerKingdomName = restoredKingdom?.name ?? '';
+        sharedWorld.settlements.set(k, { ownerName: nameKey, controllingNationId: -1, ownerColor, ownerKingdomName });
+        restoredChanged.push(k);
+      } else if (existing.ownerName === nameKey) {
+        // Already recorded as ours (e.g. from a previous restore in the same session) – keep.
       }
-      if (Array.isArray(savedGs.liberatedSettlements)) {
-        for (const k of savedGs.liberatedSettlements) {
-          if (!_isValidSettlementKey(k)) continue;
-          // Only mark neutral if no player currently owns it.
-          if (!sharedWorld.settlements.has(k)) {
-            sharedWorld.settlements.set(k, { ownerName: null, controllingNationId: -2, ownerColor: null });
-            restoredChanged.push(k);
-          }
-        }
+      // else: another player already owns it – skip silently.
+    }
+    for (const k of restoredLiberated) {
+      // Only mark neutral if no player currently owns it.
+      if (!sharedWorld.settlements.has(k)) {
+        sharedWorld.settlements.set(k, { ownerName: null, controllingNationId: -2, ownerColor: null, ownerKingdomName: '' });
+        restoredChanged.push(k);
       }
     }
     if (restoredChanged.length) broadcastWorldDelta(restoredChanged);
 
-    ws.send(JSON.stringify({ type: 'welcome', id, seed: WORLD_SEED, time: WORLD_TIME, weather: WORLD_WEATHER, name: incomingName, gameState: prev.gameState ?? null, worldState: { settlements: _worldSnapshot(), version: sharedWorld.version }, serverConfig: SERVER_CONFIG, serverGold: prev.gold ?? 0 }));
+    ws.send(JSON.stringify({ type: 'welcome', id, seed: WORLD_SEED, time: WORLD_TIME, weather: WORLD_WEATHER, x: prev.x, y: prev.y, angle: prev.angle, name: incomingName, gameState: prev.gameState ?? null, worldState: { settlements: _worldSnapshot(), version: sharedWorld.version }, serverConfig: SERVER_CONFIG, serverGold: prev.gold ?? 0 }));
     broadcastExcept(id, JSON.stringify({ type: 'join', id, name: incomingName }));
     console.log(`[↩] Player "${incomingName}" restored named session (total: ${players.size})`);
   } else {
-    // New named player – position unknown until client sends its first 'move'.
-    players.set(id, { ws, x: 0, y: 0, angle: 0, name: incomingName, hasPosition: false, lastMoveMs: Date.now(), appearance: null, kingdom: null, captured: [], liberated: [], team: '', mapBuildings: [], gold: 0 });
-    namedSessions.set(nameKey, { x: 0, y: 0, angle: 0, gameState: null, gold: 0 });
-    ws.send(JSON.stringify({ type: 'welcome', id, seed: WORLD_SEED, time: WORLD_TIME, weather: WORLD_WEATHER, name: incomingName, gameState: null, worldState: { settlements: _worldSnapshot(), version: sharedWorld.version }, serverConfig: SERVER_CONFIG, serverGold: 0 }));
+    // New named player – start at the deterministic spawn until the first move
+    // packet arrives and passes the first-move distance check.
+    players.set(id, { ws, x: DEFAULT_SPAWN_X, y: DEFAULT_SPAWN_Y, angle: 0, name: incomingName, hasPosition: false, lastMoveMs: Date.now(), appearance: null, kingdom: null, captured: [], liberated: [], team: '', mapBuildings: [], gold: 0 });
+    namedSessions.set(nameKey, { x: DEFAULT_SPAWN_X, y: DEFAULT_SPAWN_Y, angle: 0, gameState: null, gold: 0 });
+    _schedulePersist();
+    ws.send(JSON.stringify({ type: 'welcome', id, seed: WORLD_SEED, time: WORLD_TIME, weather: WORLD_WEATHER, x: DEFAULT_SPAWN_X, y: DEFAULT_SPAWN_Y, angle: 0, name: incomingName, gameState: null, worldState: { settlements: _worldSnapshot(), version: sharedWorld.version }, serverConfig: SERVER_CONFIG, serverGold: 0 }));
     broadcastExcept(id, JSON.stringify({ type: 'join', id, name: incomingName }));
     console.log(`[+] Player "${incomingName}" connected (total: ${players.size})`);
   }
@@ -448,13 +655,11 @@ function _attachHandlers(ws, id, name) {
       const player = players.get(id);
       if (!player) return;
 
-      const newX     = typeof msg.x     === 'number' ? msg.x     : player.x;
-      const newY     = typeof msg.y     === 'number' ? msg.y     : player.y;
-      const newAngle = typeof msg.angle === 'number' ? msg.angle : player.angle;
+      const newX     = Number.isFinite(msg.x)     ? msg.x     : player.x;
+      const newY     = Number.isFinite(msg.y)     ? msg.y     : player.y;
+      const newAngle = Number.isFinite(msg.angle) ? msg.angle : player.angle;
 
       // Server-authoritative movement validation.
-      // Skip speed check on the very first move (hasPosition is false and the
-      // player is teleporting from the spawn origin to wherever they actually are).
       if (player.hasPosition) {
         const now       = Date.now();
         const elapsedMs = now - player.lastMoveMs;
@@ -481,17 +686,35 @@ function _attachHandlers(ws, id, name) {
           player.lastMoveMs = now;
         }
       } else {
-        // First move: accept unconditionally and initialise the timer.
-        player.x          = newX;
-        player.y          = newY;
-        player.angle      = newAngle;
+        // First move: validate against the deterministic spawn instead of
+        // accepting an arbitrary one-time teleport.
+        const now  = Date.now();
+        const dx   = newX - player.x;
+        const dy   = newY - player.y;
+        const dist = Math.sqrt(dx * dx + dy * dy);
+
+        if (dist > FIRST_MOVE_MAX_DISTANCE_PX) {
+          const ratio = FIRST_MOVE_MAX_DISTANCE_PX / dist;
+          player.x     = player.x + dx * ratio;
+          player.y     = player.y + dy * ratio;
+          player.angle = newAngle;
+          ws.send(JSON.stringify({ type: 'correction', x: player.x, y: player.y, angle: player.angle }));
+          console.log(`[⚠] First-move teleport from "${name || id}" (dist=${dist.toFixed(0)} max=${FIRST_MOVE_MAX_DISTANCE_PX}) – corrected`);
+        } else {
+          player.x     = newX;
+          player.y     = newY;
+          player.angle = newAngle;
+        }
         player.hasPosition = true;
-        player.lastMoveMs  = Date.now();
+        player.lastMoveMs  = now;
       }
 
       // Keep the persistent named session position up to date.
       const ns = namedSessions.get(name.toLowerCase());
-      if (ns) { ns.x = player.x; ns.y = player.y; ns.angle = player.angle; }
+      if (ns) {
+        ns.x = player.x; ns.y = player.y; ns.angle = player.angle;
+        _schedulePersist();
+      }
     }
 
     if (msg.type === 'info') {
@@ -506,6 +729,12 @@ function _attachHandlers(ws, id, name) {
         const kName  = typeof msg.kingdom.name  === 'string' ? msg.kingdom.name.slice(0, 40)  : '';
         const kColor = typeof msg.kingdom.color === 'string' ? msg.kingdom.color.slice(0, 12) : '#64b5f6';
         player.kingdom = { name: kName, color: kColor };
+      }
+      const ns = namedSessions.get(name.toLowerCase());
+      if (ns) {
+        ns.appearance = player.appearance;
+        ns.kingdom = player.kingdom;
+        _schedulePersist();
       }
     }
 
@@ -564,6 +793,11 @@ function _attachHandlers(ws, id, name) {
           }
           broadcastWorldDelta(newCaptures);
         }
+        const ns = namedSessions.get(name.toLowerCase());
+        if (ns) {
+          ns.captured = player.captured;
+          _schedulePersist();
+        }
       }
 
       if (Array.isArray(msg.liberated)) {
@@ -600,9 +834,15 @@ function _attachHandlers(ws, id, name) {
 
         if (newlyLiberated.length) {
           for (const k of newlyLiberated) {
-            sharedWorld.settlements.set(k, { ownerName: null, controllingNationId: -2, ownerColor: null });
+            sharedWorld.settlements.set(k, { ownerName: null, controllingNationId: -2, ownerColor: null, ownerKingdomName: '' });
           }
           broadcastWorldDelta(newlyLiberated);
+        }
+        const ns = namedSessions.get(name.toLowerCase());
+        if (ns) {
+          ns.captured = player.captured;
+          ns.liberated = player.liberated;
+          _schedulePersist();
         }
       }
     }
@@ -631,6 +871,11 @@ function _attachHandlers(ws, id, name) {
               const player = players.get(id);
               if (player) ns.gold = player.gold;
             }
+            ns.captured = _normaliseSettlementList(msg.gameState.capturedSettlements);
+            ns.liberated = _normaliseSettlementList(msg.gameState.liberatedSettlements);
+            ns.mapBuildings = _normaliseMapBuildings(msg.gameState.mapBuildings);
+            ns.kingdom = ns.kingdom ?? _kingdomFromSave(msg.gameState);
+            _schedulePersist();
             console.log(`[💾] Saved game state for "${name}" (gold: ${ns.gold})`);
           } else {
             // Clear this player's territory from sharedWorld when they reset.
@@ -645,7 +890,16 @@ function _attachHandlers(ws, id, name) {
             // Also reset the server-tracked gold on a full save wipe.
             ns.gold = 0;
             const player = players.get(id);
-            if (player) player.gold = 0;
+            ns.captured = [];
+            ns.liberated = [];
+            ns.mapBuildings = [];
+            if (player) {
+              player.gold = 0;
+              player.captured = [];
+              player.liberated = [];
+              player.mapBuildings = [];
+            }
+            _schedulePersist();
             console.log(`[🗑] Cleared game state for "${name}"`);
           }
         }
@@ -661,16 +915,12 @@ function _attachHandlers(ws, id, name) {
       const player = players.get(id);
       if (!player) return;
       if (Array.isArray(msg.buildings)) {
-        const VALID_TYPES = new Set(['lumberCamp', 'mine', 'bridge']);
-        player.mapBuildings = msg.buildings
-          .filter(b =>
-            b && typeof b === 'object' &&
-            VALID_TYPES.has(b.type) &&
-            Number.isInteger(b.tx) && b.tx >= 0 && b.tx < MAP_WIDTH &&
-            Number.isInteger(b.ty) && b.ty >= 0 && b.ty < MAP_HEIGHT,
-          )
-          .map(b => ({ type: b.type, tx: b.tx, ty: b.ty }))
-          .slice(0, 500); // reasonable per-player cap
+        player.mapBuildings = _normaliseMapBuildings(msg.buildings);
+        const ns = namedSessions.get(name.toLowerCase());
+        if (ns) {
+          ns.mapBuildings = player.mapBuildings;
+          _schedulePersist();
+        }
       }
     }
 
@@ -683,6 +933,11 @@ function _attachHandlers(ws, id, name) {
       if (!player) return;
       const raw = typeof msg.team === 'string' ? msg.team : '';
       player.team = sanitiseTeamName(raw);
+      const ns = namedSessions.get(name.toLowerCase());
+      if (ns) {
+        ns.team = player.team;
+        _schedulePersist();
+      }
     }
 
     // ─── Action protocol ────────────────────────────────────────────────────
@@ -721,7 +976,14 @@ function _attachHandlers(ws, id, name) {
       ...snapshot,
       gameState: prevNs?.gameState ?? null,
       gold: finalGold ?? prevNs?.gold ?? null,
+      appearance: player?.appearance ?? prevNs?.appearance ?? null,
+      kingdom: player?.kingdom ?? prevNs?.kingdom ?? null,
+      captured: player?.captured ?? prevNs?.captured ?? [],
+      liberated: player?.liberated ?? prevNs?.liberated ?? [],
+      team: player?.team ?? prevNs?.team ?? '',
+      mapBuildings: player?.mapBuildings ?? prevNs?.mapBuildings ?? [],
     });
+    _schedulePersist();
   });
 
   ws.on('error', (err) => {
@@ -791,6 +1053,11 @@ function _evictPreviousOwner(key, newOwnerId) {
     if (prevPlayer?.captured) {
       prevPlayer.captured = prevPlayer.captured.filter(c => c !== key);
     }
+    const prevNs = namedSessions.get(prev.ownerName);
+    if (prevNs?.captured) {
+      prevNs.captured = prevNs.captured.filter(c => c !== key);
+      _schedulePersist();
+    }
   }
 }
 
@@ -849,6 +1116,13 @@ function _handleAction(ws, id, name, player, msg) {
     // Add to the player's captured list if not already there.
     if (!Array.isArray(player.captured)) player.captured = [];
     if (!player.captured.includes(key)) player.captured.push(key);
+    player.liberated = (player.liberated ?? []).filter(k => k !== key);
+    const ns = namedSessions.get(name.toLowerCase());
+    if (ns) {
+      ns.captured = player.captured;
+      ns.liberated = player.liberated;
+      _schedulePersist();
+    }
     broadcastWorldDelta([key]);
     ws.send(JSON.stringify({ type: 'action_ok', kind, key }));
     return;
@@ -868,10 +1142,16 @@ function _handleAction(ws, id, name, player, msg) {
       ws.send(JSON.stringify({ type: 'action_reject', kind, key, reason: 'not_owner' }));
       return;
     }
-    sharedWorld.settlements.set(key, { ownerName: null, controllingNationId: -2, ownerColor: null });
+    sharedWorld.settlements.set(key, { ownerName: null, controllingNationId: -2, ownerColor: null, ownerKingdomName: '' });
     player.captured  = (player.captured  ?? []).filter(k => k !== key);
     if (!Array.isArray(player.liberated)) player.liberated = [];
     if (!player.liberated.includes(key)) player.liberated.push(key);
+    const ns = namedSessions.get(name.toLowerCase());
+    if (ns) {
+      ns.captured = player.captured;
+      ns.liberated = player.liberated;
+      _schedulePersist();
+    }
     broadcastWorldDelta([key]);
     ws.send(JSON.stringify({ type: 'action_ok', kind, key }));
     return;
@@ -902,7 +1182,10 @@ function _handleAction(ws, id, name, player, msg) {
     const amount = Math.min(rawAmount, cap);
     player.gold = (player.gold ?? 0) + amount;
     const ns = namedSessions.get(name.toLowerCase());
-    if (ns) ns.gold = player.gold;
+    if (ns) {
+      ns.gold = player.gold;
+      _schedulePersist();
+    }
     _sendGoldSync(ws, player.gold);
     return;
   }
@@ -930,7 +1213,10 @@ function _handleAction(ws, id, name, player, msg) {
     }
     player.gold = current - amount;
     const ns = namedSessions.get(name.toLowerCase());
-    if (ns) ns.gold = player.gold;
+    if (ns) {
+      ns.gold = player.gold;
+      _schedulePersist();
+    }
     // No gold_sync needed for normal spends (client applied it locally already).
     ws.send(JSON.stringify({ type: 'action_ok', kind }));
     return;
@@ -1010,10 +1296,34 @@ wss.on('listening', () => {
   console.log(`YourKingdom 伺服器已啟動，監聽埠口 ${PORT}  世界種子：${WORLD_SEED}`);
   console.log(`客戶端連線位址：ws://<你的IP>:${PORT}`);
   console.log(`伺服器設定：PvP=${SERVER_CONFIG.pvpEnabled ? '開啟' : '關閉'}  隊伍系統=${SERVER_CONFIG.teamsEnabled ? '開啟' : '關閉'}`);
+  console.log(`多人狀態檔：${STATE_FILE}`);
   if (!SERVER_CONFIG.pvpEnabled) {
     console.log(`  ℹ️  設定 PVP_ENABLED=true 以啟用玩家互相攻擊`);
   }
   if (!SERVER_CONFIG.teamsEnabled) {
     console.log(`  ℹ️  設定 TEAMS_ENABLED=true 以啟用隊伍系統`);
+  }
+});
+
+let _isShuttingDown = false;
+function _flushAndExit(signal) {
+  if (_isShuttingDown) return;
+  _isShuttingDown = true;
+  if (_persistTimer) {
+    clearTimeout(_persistTimer);
+    _persistTimer = null;
+  }
+  _persistNow();
+  if (signal) console.log(`[i] Received ${signal}; multiplayer state flushed.`);
+  process.exit(0);
+}
+
+process.once('SIGINT',  () => _flushAndExit('SIGINT'));
+process.once('SIGTERM', () => _flushAndExit('SIGTERM'));
+process.once('beforeExit', () => {
+  if (_persistTimer) {
+    clearTimeout(_persistTimer);
+    _persistTimer = null;
+    _persistNow();
   }
 });
