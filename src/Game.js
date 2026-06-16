@@ -54,6 +54,12 @@ export class Game {
      */
     this._remoteMapBuildingRenderers = new Map();
     /**
+     * Pending server-authoritative territory actions keyed by "kind:key".
+     * The callbacks apply/reject the local UI state once the server responds.
+     * @type {Map<string, { onAccepted: () => void, onRejected: (reason: string) => void }>}
+     */
+    this._pendingTerritoryActions = new Map();
+    /**
      * The local player's current team name (mirrors what was sent to the server
      * via sendTeam()).  Used when computing ally/hostile relations.
      * @type {string}
@@ -358,6 +364,7 @@ export class Game {
     this._gameUI.onPlayerKingdomChanged = () => {
       this._structureRenderer.rebuild();
       this._mpSendInfo();
+      this._mpSendTeam();
     };
 
     // Re-broadcast appearance to peers when the player edits their character look.
@@ -406,10 +413,12 @@ export class Game {
         this._gameUI?.showToast(`${name || '玩家'} 加入了遊戲 ✓`);
       };
       this._mp.onDisconnect   = () => this._gameUI?.showToast('與伺服器斷線 ✗');
+      this._mp.onReconnect    = () => this._gameUI?.showToast('已重新連線並同步伺服器狀態 ✓');
       this._mp.onWorldSync    = (time, weather) => this._syncWorld(time, weather);
       // When the server corrects our position (speed-violation detected), snap
       // the local player sprite to the authoritative coordinates immediately.
       this._mp.onPositionCorrection = (x, y, angle) => this._onServerCorrection(x, y, angle);
+      this._mp.onWorldState = (worldState) => this._applyWorldState(worldState);
       // Apply the full canonical world state received in the 'welcome' message.
       // This ensures settlement control is in sync with the server before the
       // first frame is rendered.
@@ -440,10 +449,19 @@ export class Game {
       this._gameUI.onGoldSpent = (amount) => {
         this._mp.sendAction('gold_spend', { amount });
       };
+      // Territory changes are server-authoritative in multiplayer.  GameUI
+      // supplies callbacks that apply or reject the local mutation once the
+      // action response arrives.
+      this._gameUI.onTerritoryActionRequested = (kind, key, onAccepted, onRejected) => {
+        this._mpRequestTerritoryAction(kind, key, onAccepted, onRejected);
+      };
+      this._mp.onActionOk     = (msg) => this._onServerActionOk(msg);
+      this._mp.onActionReject = (msg) => this._onServerActionReject(msg);
 
       // Broadcast our initial appearance, kingdom info, territory and map buildings
       // immediately after init so other already-connected players see our look right away.
       this._mpSendInfo();
+      this._mpSendTeam();
       this._mpSendTerritory();
       this._mpSendMapBuildings();
     }
@@ -870,6 +888,7 @@ export class Game {
 
     const prevId     = settlement.controllingNationId;
     const prevOwned  = settlement.playerOwned;
+    const localLiberatePending = this._pendingTerritoryActions.has(`liberate:${key}`);
     const newNationId = typeof control.controllingNationId === 'number'
       ? control.controllingNationId : settlement.nationId;
 
@@ -892,7 +911,7 @@ export class Game {
           };
     } else {
       // Settlement returned to an NPC nation; also evict from local captures.
-      if (prevOwned) {
+      if (prevOwned && !localLiberatePending) {
         this._gameUI?._serverLostSettlement(key);
       }
       settlement.playerOwned  = false;
@@ -1040,6 +1059,63 @@ export class Game {
       ? { name: playerNation.name, color: playerNation.color }
       : null;
     this._mp.sendInfo(appearance, kingdom);
+  }
+
+  /**
+   * Send the local team declaration when the server has teams enabled.
+   * Until a dedicated team UI exists, the player's kingdom name is the stable
+   * team label used for ally/friendly-fire checks.
+   */
+  _mpSendTeam() {
+    if (!this._mp?.serverConfig?.teamsEnabled || !this._gameUI) return;
+    this._myTeam = this._gameUI.getPlayerNation()?.name ?? '';
+    this._mp.sendTeam(this._myTeam);
+  }
+
+  /**
+   * Request a server-authoritative territory action.
+   * @param {'capture'|'liberate'} kind
+   * @param {string} key
+   * @param {() => void} onAccepted
+   * @param {(reason: string) => void} onRejected
+   */
+  _mpRequestTerritoryAction(kind, key, onAccepted, onRejected) {
+    if (!this._mp) {
+      onAccepted?.();
+      return;
+    }
+    const actionKey = `${kind}:${key}`;
+    if (this._pendingTerritoryActions.has(actionKey)) {
+      onRejected?.('pending');
+      return;
+    }
+    this._pendingTerritoryActions.set(actionKey, { onAccepted, onRejected });
+    if (!this._mp.sendAction(kind, { key })) {
+      this._pendingTerritoryActions.delete(actionKey);
+      onRejected?.('offline');
+    }
+  }
+
+  /** @param {object} msg */
+  _onServerActionOk(msg) {
+    const kind = typeof msg.kind === 'string' ? msg.kind : '';
+    const key  = typeof msg.key === 'string' ? msg.key : '';
+    const actionKey = `${kind}:${key}`;
+    const pending = this._pendingTerritoryActions.get(actionKey);
+    if (!pending) return;
+    this._pendingTerritoryActions.delete(actionKey);
+    pending.onAccepted?.();
+  }
+
+  /** @param {object} msg */
+  _onServerActionReject(msg) {
+    const kind = typeof msg.kind === 'string' ? msg.kind : '';
+    const key  = typeof msg.key === 'string' ? msg.key : '';
+    const actionKey = `${kind}:${key}`;
+    const pending = this._pendingTerritoryActions.get(actionKey);
+    if (!pending) return;
+    this._pendingTerritoryActions.delete(actionKey);
+    pending.onRejected?.(typeof msg.reason === 'string' ? msg.reason : 'rejected');
   }
 
   /**

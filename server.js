@@ -37,7 +37,8 @@
  *         'liberate'   – { key: 'castle:N'|'village:N' }
  *         'gold_earn'  – { amount: number, source: string }
  *                         source must be one of: treasury, trade, diplomacy_demand,
- *                         peace_treaty, npc_gift, refund.  Unknown sources rejected.
+ *                         peace_treaty, npc_gift, refund, capture, plunder, sell.
+ *                         Unknown sources rejected.
  *         'gold_spend' – { amount: number }
  *                         Server deducts from authoritative balance; if amount exceeds
  *                         the server's tracked value a gold_sync correction is sent.
@@ -84,7 +85,7 @@
 
 import { WebSocketServer, WebSocket } from 'ws';
 import { MapData }                   from './src/world/MapData.js';
-import { TILE_SIZE, MAP_WIDTH, MAP_HEIGHT } from './src/world/constants.js';
+import { TILE_SIZE, MAP_WIDTH, MAP_HEIGHT, TERRAIN } from './src/world/constants.js';
 
 const PORT                = Number(process.env.PORT ?? 3000);
 const TICK_MS             = 50;     // broadcast interval (20 Hz)
@@ -132,6 +133,9 @@ const SERVER_CONFIG = Object.freeze({
  * @type {import('./src/world/MapData.js').MapData}
  */
 const _worldData = new MapData(WORLD_SEED);
+const _startTile = _worldData.findStartTile();
+const DEFAULT_SPAWN_X = (_startTile.tileX + 0.5) * TILE_SIZE;
+const DEFAULT_SPAWN_Y = (_startTile.tileY + 0.5) * TILE_SIZE;
 
 // ---------------------------------------------------------------------------
 // Movement and territory validation constants
@@ -150,6 +154,13 @@ const MAX_PLAYER_SPEED_PX_S = 260;
  * requiring precise clock synchronisation between client and server.
  */
 const MOVE_JITTER_MS = 300;
+
+/**
+ * New players start at the deterministic world spawn.  Their first movement
+ * packet is allowed a small grace radius for loading/input jitter, but no
+ * longer allows an arbitrary one-time teleport across the map.
+ */
+const FIRST_MOVE_MAX_DISTANCE_PX = 8 * TILE_SIZE;
 
 /**
  * Maximum world-pixel distance from a settlement's centre that a player must
@@ -174,6 +185,9 @@ const GOLD_EARN_SOURCES = {
   peace_treaty:       50_000, // gold received as part of a peace deal
   npc_gift:            2_000, // goodwill gift from an NPC nation
   refund:             10_000, // operation refund (failed dispatch, overpayment, …)
+  capture:             5_000, // settlement governance spoils
+  plunder:             5_000, // settlement plunder spoils
+  sell:                10_000, // item/recruit sales
 };
 
 /**
@@ -263,8 +277,8 @@ const wss = new WebSocketServer({ port: PORT });
  *   liberated: string[],
  *   team: string,
  * }>}
- * hasPosition: false until the client sends its first 'move' message, so we
- * don't broadcast the placeholder (0,0) position to other players.
+ * hasPosition: false until a new client sends its first validated 'move'
+ * message, so we don't broadcast the spawn placeholder to other players.
  * lastMoveMs: server timestamp (ms) of the last accepted 'move' message, used
  * for movement-speed validation.
  * team: team name declared by the player via the 'team' message (empty = no team).
@@ -316,6 +330,25 @@ function broadcastWorldDelta(changedKeys) {
 
 /** Validate settlement key format. */
 const _isValidSettlementKey = k => typeof k === 'string' && /^(castle|village):\d+$/.test(k);
+
+/**
+ * Validate player-published map buildings before including them in shared state.
+ * This keeps remote bridges/mines/camps consistent with terrain rules and avoids
+ * duplicate structures stacked on a single tile.
+ * @param {{ type: string, tx: number, ty: number }} b
+ * @returns {boolean}
+ */
+function _isValidMapBuilding(b) {
+  if (!b || typeof b !== 'object') return false;
+  if (!Number.isInteger(b.tx) || b.tx < 0 || b.tx >= MAP_WIDTH) return false;
+  if (!Number.isInteger(b.ty) || b.ty < 0 || b.ty >= MAP_HEIGHT) return false;
+
+  const terrain = _worldData.getTerrain(b.tx, b.ty);
+  if (b.type === 'lumberCamp') return terrain === TERRAIN.FOREST;
+  if (b.type === 'mine')       return terrain === TERRAIN.MOUNTAIN;
+  if (b.type === 'bridge')     return terrain === TERRAIN.WATER;
+  return false;
+}
 
 /**
  * Persistent name-based identity store.
@@ -422,9 +455,10 @@ wss.on('connection', (ws, req) => {
     broadcastExcept(id, JSON.stringify({ type: 'join', id, name: incomingName }));
     console.log(`[↩] Player "${incomingName}" restored named session (total: ${players.size})`);
   } else {
-    // New named player – position unknown until client sends its first 'move'.
-    players.set(id, { ws, x: 0, y: 0, angle: 0, name: incomingName, hasPosition: false, lastMoveMs: Date.now(), appearance: null, kingdom: null, captured: [], liberated: [], team: '', mapBuildings: [], gold: 0 });
-    namedSessions.set(nameKey, { x: 0, y: 0, angle: 0, gameState: null, gold: 0 });
+    // New named player – start at the deterministic spawn until the first move
+    // packet arrives and passes the first-move distance check.
+    players.set(id, { ws, x: DEFAULT_SPAWN_X, y: DEFAULT_SPAWN_Y, angle: 0, name: incomingName, hasPosition: false, lastMoveMs: Date.now(), appearance: null, kingdom: null, captured: [], liberated: [], team: '', mapBuildings: [], gold: 0 });
+    namedSessions.set(nameKey, { x: DEFAULT_SPAWN_X, y: DEFAULT_SPAWN_Y, angle: 0, gameState: null, gold: 0 });
     ws.send(JSON.stringify({ type: 'welcome', id, seed: WORLD_SEED, time: WORLD_TIME, weather: WORLD_WEATHER, name: incomingName, gameState: null, worldState: { settlements: _worldSnapshot(), version: sharedWorld.version }, serverConfig: SERVER_CONFIG, serverGold: 0 }));
     broadcastExcept(id, JSON.stringify({ type: 'join', id, name: incomingName }));
     console.log(`[+] Player "${incomingName}" connected (total: ${players.size})`);
@@ -448,13 +482,11 @@ function _attachHandlers(ws, id, name) {
       const player = players.get(id);
       if (!player) return;
 
-      const newX     = typeof msg.x     === 'number' ? msg.x     : player.x;
-      const newY     = typeof msg.y     === 'number' ? msg.y     : player.y;
-      const newAngle = typeof msg.angle === 'number' ? msg.angle : player.angle;
+      const newX     = Number.isFinite(msg.x)     ? msg.x     : player.x;
+      const newY     = Number.isFinite(msg.y)     ? msg.y     : player.y;
+      const newAngle = Number.isFinite(msg.angle) ? msg.angle : player.angle;
 
       // Server-authoritative movement validation.
-      // Skip speed check on the very first move (hasPosition is false and the
-      // player is teleporting from the spawn origin to wherever they actually are).
       if (player.hasPosition) {
         const now       = Date.now();
         const elapsedMs = now - player.lastMoveMs;
@@ -481,12 +513,27 @@ function _attachHandlers(ws, id, name) {
           player.lastMoveMs = now;
         }
       } else {
-        // First move: accept unconditionally and initialise the timer.
-        player.x          = newX;
-        player.y          = newY;
-        player.angle      = newAngle;
+        // First move: validate against the deterministic spawn instead of
+        // accepting an arbitrary one-time teleport.
+        const now  = Date.now();
+        const dx   = newX - player.x;
+        const dy   = newY - player.y;
+        const dist = Math.sqrt(dx * dx + dy * dy);
+
+        if (dist > FIRST_MOVE_MAX_DISTANCE_PX) {
+          const ratio = FIRST_MOVE_MAX_DISTANCE_PX / dist;
+          player.x     = player.x + dx * ratio;
+          player.y     = player.y + dy * ratio;
+          player.angle = newAngle;
+          ws.send(JSON.stringify({ type: 'correction', x: player.x, y: player.y, angle: player.angle }));
+          console.log(`[⚠] First-move teleport from "${name || id}" (dist=${dist.toFixed(0)} max=${FIRST_MOVE_MAX_DISTANCE_PX}) – corrected`);
+        } else {
+          player.x     = newX;
+          player.y     = newY;
+          player.angle = newAngle;
+        }
         player.hasPosition = true;
-        player.lastMoveMs  = Date.now();
+        player.lastMoveMs  = now;
       }
 
       // Keep the persistent named session position up to date.
@@ -661,16 +708,16 @@ function _attachHandlers(ws, id, name) {
       const player = players.get(id);
       if (!player) return;
       if (Array.isArray(msg.buildings)) {
-        const VALID_TYPES = new Set(['lumberCamp', 'mine', 'bridge']);
-        player.mapBuildings = msg.buildings
-          .filter(b =>
-            b && typeof b === 'object' &&
-            VALID_TYPES.has(b.type) &&
-            Number.isInteger(b.tx) && b.tx >= 0 && b.tx < MAP_WIDTH &&
-            Number.isInteger(b.ty) && b.ty >= 0 && b.ty < MAP_HEIGHT,
-          )
-          .map(b => ({ type: b.type, tx: b.tx, ty: b.ty }))
-          .slice(0, 500); // reasonable per-player cap
+        const seenTiles = new Set();
+        player.mapBuildings = [];
+        for (const b of msg.buildings) {
+          if (!_isValidMapBuilding(b)) continue;
+          const tileKey = `${b.tx},${b.ty}`;
+          if (seenTiles.has(tileKey)) continue;
+          seenTiles.add(tileKey);
+          player.mapBuildings.push({ type: b.type, tx: b.tx, ty: b.ty });
+          if (player.mapBuildings.length >= 500) break; // reasonable per-player cap
+        }
       }
     }
 

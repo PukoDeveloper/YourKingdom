@@ -127,6 +127,10 @@ export class MultiplayerClient {
      *  @type {(() => void)|null} */
     this.onDisconnect = null;
 
+    /** Called after an automatic reconnect completes and welcome state is replayed.
+     *  @type {(() => void)|null} */
+    this.onReconnect = null;
+
     /** Called with the authoritative world time and weather on each server state broadcast.
      *  @type {((time: number, weather: number) => void)|null} */
     this.onWorldSync = null;
@@ -146,6 +150,18 @@ export class MultiplayerClient {
      * @type {((delta: { settlements: Record<string, object|null>, version: number }) => void)|null}
      */
     this.onWorldDelta = null;
+
+    /**
+     * Called when the server accepts an action request.
+     * @type {((msg: object) => void)|null}
+     */
+    this.onActionOk = null;
+
+    /**
+     * Called when the server rejects an action request.
+     * @type {((msg: object) => void)|null}
+     */
+    this.onActionReject = null;
 
     /** Called when the chosen name is already taken by an active player.
      *  @type {((name: string) => void)|null} */
@@ -354,10 +370,26 @@ export class MultiplayerClient {
     setTimeout(() => {
       if (this._destroyed) return;
       this._openSocket(
-        () => { /* reconnected silently */ },
+        () => {
+          this._emitWelcomeSync();
+          this.onReconnect?.();
+        },
         () => this._scheduleReconnect(),
       );
     }, delay);
+  }
+
+  /**
+   * Replay the state that arrived with a reconnect welcome message through the
+   * same callbacks used for live updates.  Game.js wires these callbacks after
+   * initialisation, so reconnects can resynchronise without a full page reload.
+   */
+  _emitWelcomeSync() {
+    if (this.worldState) this.onWorldState?.(this.worldState);
+    if (typeof this.serverGold === 'number') this.onGoldSync?.(this.serverGold);
+    if (typeof this.dayTime === 'number' && typeof this.weather === 'number') {
+      this.onWorldSync?.(this.dayTime, this.weather);
+    }
   }
 
   _handleMessage(msg) {
@@ -393,7 +425,12 @@ export class MultiplayerClient {
           this.onGoldSync?.(msg.balance);
         }
         break;
-      // action_ok / action_reject are handled by per-action callbacks (sendAction).
+      case 'action_ok':
+        this.onActionOk?.(msg);
+        break;
+      case 'action_reject':
+        this.onActionReject?.(msg);
+        break;
     }
   }
 
@@ -403,10 +440,12 @@ export class MultiplayerClient {
    *
    * @param {string} kind    Action kind, e.g. 'capture', 'liberate', 'buy', 'declare_war'.
    * @param {object} [payload]  Additional action parameters.
+   * @returns {boolean} true when the message was queued on an open socket.
    */
   sendAction(kind, payload = {}) {
-    if (!this._ws || this._ws.readyState !== WebSocket.OPEN) return;
+    if (!this._ws || this._ws.readyState !== WebSocket.OPEN) return false;
     this._ws.send(JSON.stringify({ type: 'action', kind, ...payload }));
+    return true;
   }
 
   /**
